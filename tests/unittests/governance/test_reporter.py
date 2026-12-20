@@ -203,9 +203,9 @@ def test_execution_failed_records_the_state(context):
 
 def test_retry_prefers_the_explicit_task_id_and_records_attempt_data(context):
     event = translate_task_retried(
-        event=FakeTask(name="fallback"),
+        event=FakeTask(name="Enrich"),
         execution_context=context,
-        task_id="Enrich",
+        task_id="a6dc3620-raw-hex-id",
         retry_count=2,
         max_attempts=3,
         backoff=1.5,

@@ -26,9 +26,8 @@ def test_event_types_are_namespaced_by_subject():
 
 def test_schema_name_resolves_the_scoped_route():
     # Producer and consumer must resolve the same physical queue or nothing is
-    # delivered. The name is no longer a flat global string: it is the model's
-    # storage route, scoped to the deployment's project and node so Redis
-    # administration never scans one flat keyspace.
+    # delivered. Events share a project-scoped queue so multi-cluster nodes
+    # fan-in cleanly while carrying their emitting ``node_id`` in each event.
     config = VolnuxConfig.get_instance()
     backend = asyncio.run(GovernanceEvent.get_backend())
     resolved = asyncio.run(GovernanceEvent.get_schema_name())
@@ -37,7 +36,6 @@ def test_schema_name_resolves_the_scoped_route():
     assert route.components == [
         "volnux",
         "{project_id}",
-        "{node_id}",
         "governance",
         "events",
     ]
@@ -45,7 +43,6 @@ def test_schema_name_resolves_the_scoped_route():
         [
             "volnux",
             config.get("PROJECT_ID"),
-            config.get_node_id(),
             "governance",
             "events",
         ]

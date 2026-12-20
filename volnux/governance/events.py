@@ -121,23 +121,18 @@ class GovernanceEvent(MessagingBackendIntegrationMixin, BaseModel):
 
     @classmethod
     def get_storage_route(cls) -> StorageRoute:
-        """Project- and node-scoped route for the event feed.
+        """Project-scoped route for the shared governance event feed.
 
-        Scoping keeps every governance key under ``volnux:<project>:<node>...``
-        instead of one flat global name, so Redis KEYS/SCAN and expiry sweeps
-        stay narrow. Producer and consumer must run with the same PROJECT_ID
-        and mesh node id configured — they then resolve this same route and
-        meet on one queue.
+        All engine clusters in a project publish their events to one shared
+        project queue (``volnux:<project_id>:governance:events``). Each event
+        carries its emitting ``node_id`` in the payload so the platform can
+        attribute heartbeats, executions, and HITL requests to the right node
+        without scanning per-node keys. Commands remain node-scoped.
         """
-        config = cls.get_volnux_config()
         return StorageRoute(
-            components=["volnux", "{project_id}", "{node_id}", "governance", "events"],
+            components=["volnux", "{project_id}", "governance", "events"],
             routing_keys=lambda: {
                 "project_id": required_project_id(),
-                # Via the canonical accessor, not a "NODE_ID" config key: that
-                # key is not seeded from VOLNUX_MESH_NODE_ID, while this is the
-                # same accessor the event's own node_id field defaults to.
-                "node_id": config.get_node_id(),
             },
         )
 
