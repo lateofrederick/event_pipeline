@@ -479,14 +479,32 @@ async def handle_workflow_register(command: GovernanceCommand) -> None:
         )
         return
 
+    registry = _get_workflow_registry()
+    previous = registry.get_workflow_config(name)
+    if previous is not None:
+        previous_path = getattr(previous, "path", None)
+        has_marker = (
+            previous_path is not None
+            and (Path(previous_path) / _PACKAGE_MARKER).exists()
+        )
+        if not has_marker:
+            logger.warning(
+                "Refusing workflow.register for %r (command %s): existing "
+                "registered workflow at %s carries no %s marker — refusing "
+                "to clobber an operator-authored workflow",
+                name,
+                command.command_id,
+                previous_path,
+                _PACKAGE_MARKER,
+            )
+            return
+
     workflow_dir = _registration_root() / _slug(name)
     if not _persist_workflow_package(
         workflow_dir, name=name, source=source_text, version=version, mode=mode
     ):
         return
 
-    registry = _get_workflow_registry()
-    previous = registry.get_workflow_config(name)
     config = _instantiate_workflow(workflow_dir, name)
     if previous is not None:
         # Trigger instances are owned by the trigger engine and bound to this

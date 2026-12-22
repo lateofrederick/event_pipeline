@@ -419,6 +419,7 @@ async def handle_execution_dispatch(command: GovernanceCommand) -> None:
         return
 
     params = dict(command.params)
+    params.pop(EXECUTION_ID_PARAM, None)
     if command.execution_id:
         params[EXECUTION_ID_PARAM] = command.execution_id
 

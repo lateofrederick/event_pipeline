@@ -36,12 +36,17 @@ connect).
 
 import asyncio
 import logging
+import os
 import threading
+import time
+from collections import OrderedDict
 from typing import Awaitable, Callable, Dict, Iterable, Optional
 
-from volnux.exceptions import SerializationError
+from volnux.config import VolnuxConfig
+from volnux.exceptions import ImproperlyConfigured, SerializationError
 
 from .commands import GovernanceCommand
+from .events import required_project_id
 from .signing import (
     SIGNATURE_FIELD,
     WireSignatureError,
@@ -50,6 +55,60 @@ from .signing import (
 )
 
 logger = logging.getLogger(__name__)
+volnux_config = VolnuxConfig.get_instance()
+
+WIRE_MAX_AGE_ENV: str = "VOLNUX_WIRE_MAX_AGE_SECONDS"
+_DEFAULT_WIRE_MAX_AGE_SECONDS: float = 300.0
+_WIRE_FUTURE_SKEW_SECONDS: float = 60.0
+_MAX_SEEN_COMMANDS: int = 4096
+
+# Bounded TTL cache of processed command IDs for replay protection.
+_seen_commands: "OrderedDict[str, float]" = OrderedDict()
+_seen_commands_lock = threading.Lock()
+
+
+def _get_wire_max_age_seconds() -> float:
+    """Return the configured maximum command age in seconds."""
+    raw = os.environ.get(WIRE_MAX_AGE_ENV)
+    if raw is not None:
+        try:
+            value = float(raw)
+            if value > 0:
+                return value
+        except (TypeError, ValueError):
+            pass
+        logger.warning(
+            "Invalid %s=%r; using default %.1f seconds",
+            WIRE_MAX_AGE_ENV,
+            raw,
+            _DEFAULT_WIRE_MAX_AGE_SECONDS,
+        )
+    return _DEFAULT_WIRE_MAX_AGE_SECONDS
+
+
+def clear_seen_commands() -> None:
+    """Clear the replay-protection cache of seen command IDs (for tests)."""
+    with _seen_commands_lock:
+        _seen_commands.clear()
+
+
+def _check_and_record_command_id(
+    command_id: str, *, now: float, ttl: float
+) -> bool:
+    """Return ``True`` if ``command_id`` is fresh and record it; ``False`` on replay."""
+    with _seen_commands_lock:
+        while _seen_commands:
+            oldest_id, oldest_ts = next(iter(_seen_commands.items()))
+            if now - oldest_ts > ttl:
+                _seen_commands.popitem(last=False)
+            else:
+                break
+        if command_id in _seen_commands:
+            return False
+        _seen_commands[command_id] = now
+        while len(_seen_commands) > _MAX_SEEN_COMMANDS:
+            _seen_commands.popitem(last=False)
+        return True
 
 #: A command handler: receives one command, completes when it is handled.
 #: Handlers own their own error policy for *logical* failures (unknown workflow
@@ -131,6 +190,63 @@ async def dispatch_command(command: GovernanceCommand) -> None:
             )
             return
 
+        max_age = _get_wire_max_age_seconds()
+        now = time.time()
+        issued_at = command.issued_at
+        if (
+            not isinstance(issued_at, (int, float))
+            or (now - issued_at) > max_age
+            or (issued_at - now) > _WIRE_FUTURE_SKEW_SECONDS
+        ):
+            logger.warning(
+                "Rejecting governance command %s (%s): stale or future issued_at=%r "
+                "(now=%.3f, max_age=%.1fs, future_skew=%.1fs)",
+                command.command_id,
+                command.command_type,
+                issued_at,
+                now,
+                max_age,
+                _WIRE_FUTURE_SKEW_SECONDS,
+            )
+            return
+
+        if not _check_and_record_command_id(
+            command.command_id, now=now, ttl=max_age * 2
+        ):
+            logger.warning(
+                "Rejecting replayed governance command %s (%s): duplicate command_id",
+                command.command_id,
+                command.command_type,
+            )
+            return
+
+    try:
+        expected_project_id: Optional[str] = required_project_id()
+    except ImproperlyConfigured:
+        expected_project_id = None
+    if expected_project_id and command.project_id != expected_project_id:
+        logger.warning(
+            "Rejecting governance command %s (%s): project_id %r does not match "
+            "configured project %r",
+            command.command_id,
+            command.command_type,
+            command.project_id,
+            expected_project_id,
+        )
+        return
+
+    local_node_id = volnux_config.get_node_id()
+    if command.target_node_id and command.target_node_id != local_node_id:
+        logger.warning(
+            "Rejecting governance command %s (%s): target_node_id %r does not "
+            "match local node %r",
+            command.command_id,
+            command.command_type,
+            command.target_node_id,
+            local_node_id,
+        )
+        return
+
     handler = _handlers.get(command.command_type)
     if handler is None:
         logger.warning(
@@ -183,7 +299,9 @@ class GovernanceCommandConsumer:
         logged and dropped — so it never short-circuits the batch.
         """
         read = 0
-        while read < self._batch_size:
+        attempts = 0
+        while attempts < self._batch_size:
+            attempts += 1
             try:
                 command = await GovernanceCommand.dequeue(timeout=self._poll_timeout)
             except (WireSignatureError, SerializationError) as exc:

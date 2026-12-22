@@ -147,11 +147,22 @@ class GovernanceCommand(MessagingBackendIntegrationMixin, BaseModel):
                 "Invalid or missing HMAC signature on GovernanceCommand"
             )
 
+        fields = getattr(type(self), "__fields__", None)
+        if fields:
+            allowed_fields = {k for k in fields.keys() if not k.startswith("_")}
+        else:
+            allowed_fields = {
+                k
+                for cls in type(self).__mro__
+                for k in getattr(cls, "__annotations__", {}).keys()
+                if not k.startswith("_")
+            }
+
         extra_fields: Dict[str, Any] = {}
         for key, value in state.items():
             if key in ("id", "_backend_class", SIGNATURE_FIELD):
                 continue
-            if hasattr(type(self), key):
+            if key in allowed_fields:
                 setattr(self, key, value)
             else:
                 extra_fields[key] = value

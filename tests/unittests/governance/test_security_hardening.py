@@ -15,6 +15,7 @@ import hmac
 import importlib.util
 import json
 import logging
+import time
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -22,7 +23,10 @@ import pytest
 
 from volnux.backends.stores.inmemory import InMemoryKeyValueStoreBackend
 from volnux.conf import override_settings
-from volnux.governance import execution_control
+from volnux.config import VolnuxConfig
+from volnux.constants import EXECUTION_ID_PARAM
+from volnux.exceptions import ImproperlyConfigured, SerializationError
+from volnux.governance import control, execution_control, registrations
 from volnux.governance.commands import (
     CommandType,
     GovernanceCommand,
@@ -31,23 +35,30 @@ from volnux.governance.commands import (
 )
 from volnux.governance.control import (
     GovernanceCommandConsumer,
+    clear_seen_commands,
     dispatch_command,
     register_command_handler,
     unregister_command_handler,
 )
 from volnux.governance.events import EventType, GovernanceEvent
 from volnux.governance.registrations import (
+    _PACKAGE_MARKER,
     _TriggerMappingError,
     _persist_workflow_package,
     _resolve_config_dependency,
     _slug,
+    handle_workflow_register,
 )
 from volnux.governance.signing import (
+    ALLOW_UNSIGNED_WIRE_ENV,
+    ENV_NAME_ENV,
     SIGNATURE_FIELD,
     WIRE_SECRET_ENV,
     WireSignatureError,
+    _ENVELOPE_EXCLUDED_FIELDS,
     canonical_payload_bytes,
     compute_signature,
+    get_wire_secret,
     sign_payload,
     verify_payload,
 )
@@ -440,3 +451,397 @@ def test_eng_v5_slug_prevents_collisions_and_is_deterministic() -> None:
     expected_under_suffix = hashlib.sha256(b"pay_v1").hexdigest()[:8]
     assert slug_dot == f"pay_v1_{expected_dot_suffix}"
     assert slug_under == f"pay_v1_{expected_under_suffix}"
+
+
+# ---------------------------------------------------------------------------
+# ENG2-01: Replay protection (freshness + bounded command_id cache)
+# ---------------------------------------------------------------------------
+
+
+def _sign_command(cmd: GovernanceCommand) -> GovernanceCommand:
+    """Round-trip a command through get_state/set_state so it carries its wire signature."""
+    state = cmd.get_state()
+    restored = GovernanceCommand.__new__(GovernanceCommand)
+    restored.set_state(state)
+    return restored
+
+
+def test_eng2_01_replay_protection_rejects_stale_future_and_duplicate_commands(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Signed commands that are stale, too far in the future, or replayed are dropped."""
+    monkeypatch.setenv(WIRE_SECRET_ENV, "a" * 32)
+    monkeypatch.setenv("VOLNUX_WIRE_MAX_AGE_SECONDS", "120")
+    clear_seen_commands()
+    received: List[str] = []
+
+    async def _handler(cmd: GovernanceCommand) -> None:
+        received.append(cmd.command_id)
+
+    register_command_handler(CommandType.EXECUTION_STOP, _handler)
+    try:
+        with override_settings(PROJECT_ID="acme"):
+            now = time.time()
+
+            # 1. Stale command (older than 120s) is rejected.
+            stale = new_governance_command(
+                CommandType.EXECUTION_STOP, execution_id="exec-stale"
+            )
+            stale.issued_at = now - 121.0
+            with caplog.at_level(logging.WARNING):
+                asyncio.run(dispatch_command(_sign_command(stale)))
+            assert received == []
+            assert "stale or future" in caplog.text
+
+            # 2. Future command (beyond 60s skew) is rejected.
+            caplog.clear()
+            future = new_governance_command(
+                CommandType.EXECUTION_STOP, execution_id="exec-future"
+            )
+            future.issued_at = now + 61.0
+            with caplog.at_level(logging.WARNING):
+                asyncio.run(dispatch_command(_sign_command(future)))
+            assert received == []
+            assert "stale or future" in caplog.text
+
+            # 3. Fresh command succeeds once, then replay of same command_id is rejected.
+            caplog.clear()
+            fresh = new_governance_command(
+                CommandType.EXECUTION_STOP, execution_id="exec-fresh"
+            )
+            signed_fresh = _sign_command(fresh)
+            asyncio.run(dispatch_command(signed_fresh))
+            assert received == [fresh.command_id]
+
+            with caplog.at_level(logging.WARNING):
+                asyncio.run(dispatch_command(_sign_command(fresh)))
+            assert received == [fresh.command_id]
+            assert "replayed" in caplog.text
+
+            # 4. clear_seen_commands resets the replay cache for tests.
+            clear_seen_commands()
+            asyncio.run(dispatch_command(_sign_command(fresh)))
+            assert received == [fresh.command_id, fresh.command_id]
+    finally:
+        clear_seen_commands()
+        unregister_command_handler(CommandType.EXECUTION_STOP, _handler)
+
+
+def test_eng2_01_seen_commands_cache_is_bounded() -> None:
+    """The seen command_id cache never exceeds _MAX_SEEN_COMMANDS entries."""
+    clear_seen_commands()
+    try:
+        now = time.time()
+        for i in range(control._MAX_SEEN_COMMANDS + 25):
+            assert control._check_and_record_command_id(
+                f"cmd-{i}", now=now, ttl=600.0
+            )
+        assert len(control._seen_commands) == control._MAX_SEEN_COMMANDS
+        # Oldest entry was evicted; newest entry is still present.
+        assert "cmd-0" not in control._seen_commands
+        assert f"cmd-{control._MAX_SEEN_COMMANDS + 24}" in control._seen_commands
+    finally:
+        clear_seen_commands()
+
+
+# ---------------------------------------------------------------------------
+# ENG2-02 & ENG2-04: Centralized project_id and target_node_id enforcement
+# ---------------------------------------------------------------------------
+
+
+def test_eng2_02_dispatch_rejects_mismatched_project_id_and_preserves_wire_contract(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """dispatch_command rejects commands whose project_id mismatches required_project_id."""
+    monkeypatch.delenv(WIRE_SECRET_ENV, raising=False)
+    assert _ENVELOPE_EXCLUDED_FIELDS == frozenset(
+        {"signature", "id", "_backend_class", "schema_version"}
+    )
+    received: List[str] = []
+
+    async def _handler(cmd: GovernanceCommand) -> None:
+        received.append(cmd.command_id)
+
+    register_command_handler(CommandType.EXECUTION_STOP, _handler)
+    try:
+        with override_settings(PROJECT_ID="project-a"):
+            wrong = new_governance_command(
+                CommandType.EXECUTION_STOP, execution_id="exec-1"
+            )
+            wrong.project_id = "project-b"
+            with caplog.at_level(logging.WARNING):
+                asyncio.run(dispatch_command(wrong))
+            assert received == []
+            assert "project_id" in caplog.text
+
+            good = new_governance_command(
+                CommandType.EXECUTION_STOP, execution_id="exec-2"
+            )
+            asyncio.run(dispatch_command(good))
+            assert received == [good.command_id]
+    finally:
+        unregister_command_handler(CommandType.EXECUTION_STOP, _handler)
+
+
+def test_eng2_04_dispatch_rejects_mismatched_target_node_id(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """dispatch_command rejects commands targeting a different node_id."""
+    monkeypatch.delenv(WIRE_SECRET_ENV, raising=False)
+    local_node = VolnuxConfig.get_instance().get_node_id()
+    received: List[str] = []
+
+    async def _handler(cmd: GovernanceCommand) -> None:
+        received.append(cmd.command_id)
+
+    register_command_handler(CommandType.EXECUTION_STOP, _handler)
+    try:
+        with override_settings(PROJECT_ID="acme"):
+            other_node = new_governance_command(
+                CommandType.EXECUTION_STOP,
+                execution_id="exec-other",
+                target_node_id=f"{local_node}-other",
+            )
+            with caplog.at_level(logging.WARNING):
+                asyncio.run(dispatch_command(other_node))
+            assert received == []
+            assert "target_node_id" in caplog.text
+
+            same_node = new_governance_command(
+                CommandType.EXECUTION_STOP,
+                execution_id="exec-same",
+                target_node_id=local_node,
+            )
+            asyncio.run(dispatch_command(same_node))
+            assert received == [same_node.command_id]
+    finally:
+        unregister_command_handler(CommandType.EXECUTION_STOP, _handler)
+
+
+# ---------------------------------------------------------------------------
+# ENG2-03: Fail-closed wire secret in production & reject whitespace/weak secrets
+# ---------------------------------------------------------------------------
+
+
+def test_eng2_03_wire_secret_validation_and_production_fail_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Whitespace secrets always fail; production requires >=32-byte secret unless opted out."""
+    monkeypatch.delenv(ENV_NAME_ENV, raising=False)
+    monkeypatch.delenv(ALLOW_UNSIGNED_WIRE_ENV, raising=False)
+
+    # Non-production unset returns None.
+    monkeypatch.delenv(WIRE_SECRET_ENV, raising=False)
+    assert get_wire_secret() is None
+
+    # Whitespace-only raises ValueError everywhere.
+    monkeypatch.setenv(WIRE_SECRET_ENV, "   \t\n ")
+    with pytest.raises(ValueError, match="whitespace-only"):
+        get_wire_secret()
+
+    # Production without secret raises ImproperlyConfigured (case-insensitive).
+    monkeypatch.setenv(ENV_NAME_ENV, "PRODUCTION")
+    monkeypatch.delenv(WIRE_SECRET_ENV, raising=False)
+    with pytest.raises(ImproperlyConfigured):
+        get_wire_secret()
+
+    # Production with short secret (<32 bytes) raises ImproperlyConfigured.
+    monkeypatch.setenv(WIRE_SECRET_ENV, "short-secret")
+    with pytest.raises(ImproperlyConfigured):
+        get_wire_secret()
+
+    # Production with >=32-byte secret succeeds.
+    strong = "s" * 32
+    monkeypatch.setenv(WIRE_SECRET_ENV, strong)
+    assert get_wire_secret() == strong
+
+    # Production with explicit opt-out allows unsigned mode.
+    monkeypatch.delenv(WIRE_SECRET_ENV, raising=False)
+    monkeypatch.setenv(ALLOW_UNSIGNED_WIRE_ENV, "true")
+    assert get_wire_secret() is None
+    monkeypatch.setenv(ALLOW_UNSIGNED_WIRE_ENV, "1")
+    assert get_wire_secret() is None
+
+
+# ---------------------------------------------------------------------------
+# ENG2-05: set_state() strict schema field allowlist
+# ---------------------------------------------------------------------------
+
+
+def test_eng2_05_set_state_blocks_dunder_and_method_shadowing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """set_state must ignore __dict__, methods like dump, and private attributes."""
+    monkeypatch.delenv(WIRE_SECRET_ENV, raising=False)
+
+    with override_settings(PROJECT_ID="acme"):
+        cmd = new_governance_command(
+            CommandType.EXECUTION_STOP, execution_id="exec-safe"
+        )
+        cmd_state = cmd.get_state()
+        cmd_state["__dict__"] = {"pwned": True}
+        cmd_state["dump"] = "not-callable"
+        cmd_state["get_state"] = "shadowed"
+        cmd_state["_private_inject"] = "evil"
+
+        restored_cmd = GovernanceCommand.__new__(GovernanceCommand)
+        restored_cmd.set_state(cmd_state)
+        assert callable(restored_cmd.dump)
+        assert callable(restored_cmd.get_state)
+        assert "pwned" not in restored_cmd.__dict__
+        assert not hasattr(restored_cmd, "_private_inject")
+        assert restored_cmd.dump("dict")["execution_id"] == "exec-safe"
+
+        evt = GovernanceEvent(
+            event_type=EventType.EXECUTION_STARTED,
+            event_id="evt-safe",
+            occurred_at=1_700_000_000.0,
+            execution_id="exec-safe",
+            task_id=None,
+            workflow_id=None,
+            workflow_name="demo",
+            sequence=1,
+            payload={"ok": True},
+        )
+        evt_state = evt.get_state()
+        evt_state["__dict__"] = {"pwned": True}
+        evt_state["dump"] = "not-callable"
+        evt_state["_private_inject"] = "evil"
+
+        restored_evt = GovernanceEvent.__new__(GovernanceEvent)
+        restored_evt.set_state(evt_state)
+        assert callable(restored_evt.dump)
+        assert "pwned" not in restored_evt.__dict__
+        assert not hasattr(restored_evt, "_private_inject")
+        assert restored_evt.dump("dict")["event_id"] == "evt-safe"
+
+
+# ---------------------------------------------------------------------------
+# ENG2-06: In-memory clobber guard on operator-authored workflows
+# ---------------------------------------------------------------------------
+
+
+def test_eng2_06_handle_workflow_register_refuses_to_clobber_operator_workflow(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """workflow.register must not replace a registered workflow lacking _PACKAGE_MARKER."""
+    operator_dir = tmp_path / "operator_wf"
+    operator_dir.mkdir()
+    reg_root = tmp_path / "gov_workflows"
+    reg_root.mkdir()
+
+    class _FakeConfig:
+        def __init__(self, path: Path) -> None:
+            self.path = path
+            self.triggers = []
+
+    operator_cfg = _FakeConfig(operator_dir)
+    registered: List[Any] = []
+
+    class _FakeRegistry:
+        def get_workflow_config(self, name: str) -> Any:
+            return operator_cfg if name == "critical_wf" else None
+
+        def register(self, cfg: Any, replace: bool = False) -> None:
+            registered.append((cfg, replace))
+
+    monkeypatch.setattr(registrations, "_get_workflow_registry", lambda: _FakeRegistry())
+    monkeypatch.setattr(registrations, "_registration_root", lambda: reg_root)
+
+    with override_settings(PROJECT_ID="acme"):
+        cmd = new_governance_command(
+            CommandType.WORKFLOW_REGISTER,
+            workflow_name="critical_wf",
+            payload={"name": "critical_wf", "source": "A -> B"},
+        )
+        with caplog.at_level(logging.WARNING):
+            asyncio.run(handle_workflow_register(cmd))
+
+    assert registered == []
+    assert list(reg_root.iterdir()) == []
+    assert _PACKAGE_MARKER in caplog.text
+
+
+# ---------------------------------------------------------------------------
+# ENG2-07: EXECUTION_ID_PARAM spoofing prevention
+# ---------------------------------------------------------------------------
+
+
+def test_eng2_07_handle_execution_dispatch_strips_spoofed_execution_id_param(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """EXECUTION_ID_PARAM in command.params is stripped unconditionally before setting."""
+    captured: List[Dict[str, Any]] = []
+
+    class _CapturingWorkflow:
+        name = "capture-wf"
+
+        async def run_workflow(
+            self, params: Dict[str, Any], run_type: str = "single"
+        ) -> None:
+            captured.append(dict(params))
+
+    wf = _CapturingWorkflow()
+    monkeypatch.setattr(execution_control, "_resolve_workflow", lambda _cmd: wf)
+
+    async def _run() -> None:
+        execution_control._dispatched_tasks.clear()
+        with override_settings(PROJECT_ID="acme"):
+            # Case 1: command.execution_id is None, params tries to spoof EXECUTION_ID_PARAM.
+            cmd_no_id = new_governance_command(
+                CommandType.EXECUTION_DISPATCH,
+                execution_id=None,
+                workflow_name="capture-wf",
+                params={"foo": "bar", EXECUTION_ID_PARAM: "spoofed-exec-id"},
+            )
+            await execution_control.handle_execution_dispatch(cmd_no_id)
+
+            # Case 2: command.execution_id is set, params tries to spoof a different value.
+            cmd_with_id = new_governance_command(
+                CommandType.EXECUTION_DISPATCH,
+                execution_id="real-exec-id",
+                workflow_name="capture-wf",
+                params={"foo": "baz", EXECUTION_ID_PARAM: "spoofed-exec-id"},
+            )
+            await execution_control.handle_execution_dispatch(cmd_with_id)
+
+            await asyncio.gather(*list(execution_control._dispatched_tasks))
+
+    asyncio.run(_run())
+    assert captured == [
+        {"foo": "bar"},
+        {"foo": "baz", EXECUTION_ID_PARAM: "real-exec-id"},
+    ]
+
+
+# ---------------------------------------------------------------------------
+# ENG2-08: Consumer loop starvation protection on invalid command flood
+# ---------------------------------------------------------------------------
+
+
+def test_eng2_08_consumer_run_once_bounds_attempts_on_invalid_command_flood(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """run_once must return after batch_size attempts even if every dequeue fails."""
+    dequeue_calls = 0
+
+    async def _always_invalid(cls, timeout: float = 0.0) -> Any:
+        nonlocal dequeue_calls
+        dequeue_calls += 1
+        if dequeue_calls % 2 == 0:
+            raise SerializationError("corrupt payload")
+        raise WireSignatureError("bad signature")
+
+    monkeypatch.setattr(
+        GovernanceCommand, "dequeue", classmethod(_always_invalid)
+    )
+
+    consumer = GovernanceCommandConsumer(batch_size=5, poll_timeout=0.01)
+    read = asyncio.run(consumer.run_once())
+    assert read == 0
+    assert dequeue_calls == 5

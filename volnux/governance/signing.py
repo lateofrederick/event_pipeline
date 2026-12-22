@@ -24,7 +24,12 @@ import json
 import os
 from typing import Any, Dict, Mapping, Optional
 
+from volnux.exceptions import ImproperlyConfigured
+
 WIRE_SECRET_ENV: str = "VOLNUX_WIRE_SECRET"
+ENV_NAME_ENV: str = "VOLNUX_ENV"
+ALLOW_UNSIGNED_WIRE_ENV: str = "VOLNUX_ALLOW_UNSIGNED_WIRE"
+MIN_PRODUCTION_SECRET_BYTES: int = 32
 SIGNATURE_FIELD: str = "signature"
 _ENVELOPE_EXCLUDED_FIELDS = frozenset(
     {SIGNATURE_FIELD, "id", "_backend_class", "schema_version"}
@@ -35,9 +40,41 @@ class WireSignatureError(ValueError):
     """Raised when a governance wire payload fails HMAC-SHA256 verification."""
 
 
+def _is_production_env() -> bool:
+    return os.environ.get(ENV_NAME_ENV, "").strip().lower() == "production"
+
+
+def _allow_unsigned_wire() -> bool:
+    return os.environ.get(ALLOW_UNSIGNED_WIRE_ENV, "").strip().lower() in (
+        "1",
+        "true",
+    )
+
+
 def get_wire_secret() -> Optional[str]:
-    """Return the configured wire signing secret, or ``None`` if unset/empty."""
+    """Return the configured wire signing secret, or ``None`` if unset/empty.
+
+    Raises:
+        ValueError: If ``VOLNUX_WIRE_SECRET`` is set to a whitespace-only value.
+        ImproperlyConfigured: In production (``VOLNUX_ENV=production``) when
+            ``VOLNUX_ALLOW_UNSIGNED_WIRE`` is not enabled and
+            ``VOLNUX_WIRE_SECRET`` is missing or shorter than 32 bytes.
+    """
     secret = os.environ.get(WIRE_SECRET_ENV)
+    if secret is not None and secret != "" and not secret.strip():
+        raise ValueError("VOLNUX_WIRE_SECRET must not be whitespace-only")
+
+    if _is_production_env() and not _allow_unsigned_wire():
+        if not secret:
+            raise ImproperlyConfigured(
+                "VOLNUX_WIRE_SECRET must be set in production "
+                "(or set VOLNUX_ALLOW_UNSIGNED_WIRE=true to explicitly allow unsigned mode)"
+            )
+        if len(secret.encode("utf-8")) < MIN_PRODUCTION_SECRET_BYTES:
+            raise ImproperlyConfigured(
+                f"VOLNUX_WIRE_SECRET must be at least {MIN_PRODUCTION_SECRET_BYTES} bytes in production"
+            )
+
     return secret if secret else None
 
 
